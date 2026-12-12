@@ -61,11 +61,10 @@ different endpoint or executable.
 |---|---|---|
 | `foundryLocal.endpoint` | *(auto)* | Optional base URL for the Foundry Local CLI provider. Empty = discover via the `foundry` CLI. |
 | `foundryLocal.cliPath` | *(PATH)* | Full path to `foundry`, if it isn't on PATH. |
-| `foundryLocal.maxInputTokens` | 8192 | Context window reported to VS Code. |
+| `foundryLocal.maxInputTokens` | 0 (auto) | Context window reported to VS Code. 0 uses each model's length from `foundry model info` (32768 if unavailable); set a value to cap it. |
 | `foundryLocal.maxOutputTokens` | 4096 | Max tokens per completion. |
 
-The picker shows **12K** context for a default install: VS Code displays
-`maxInputTokens + maxOutputTokens`.
+The picker shows `maxInputTokens + maxOutputTokens` as the context size.
 
 ## Platform notes
 
@@ -143,7 +142,7 @@ BYOK covers it without an extension.
 
 ## Not implemented
 
-- **Image input** — reported as `false`; add it when a vision model reaches the catalog.
+- **Image input** — enabled per model when `foundry model info` lists `image` in `inputModalities` (e.g. `qwen3.5-9b`); images are sent as `image_url` data URIs.
 - **Embeddings and transcription** — this is a chat provider; Whisper models are filtered out.
 - **Real per-model context lengths** — Foundry Local doesn't publish them, hence the setting.
 - **Tool calling verified against a live model** — the wire format is unit-tested and

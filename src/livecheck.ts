@@ -21,7 +21,13 @@ async function main() {
 		return;
 	}
 
-	const model = models[0];
+	// Some downloaded models can't be loaded by the runtime, so allow an override and prefer tool-capable ones.
+	const wanted = process.env.FOUNDRY_MODEL;
+	const model =
+		models.find((m) => wanted && (m.id === wanted || m.alias === wanted)) ??
+		models.find((m) => m.supportsToolCalling) ??
+		models[0];
+	console.log('using:', model.id);
 	const body = {
 		model: model.id,
 		messages: toOpenAiMessages([{ role: 1, content: [{ value: 'Reply with exactly: PONG' }] }]),

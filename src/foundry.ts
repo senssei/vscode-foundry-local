@@ -123,15 +123,40 @@ export interface Model {
 	alias?: string;
 	device?: string;
 	supportsToolCalling?: boolean;
+	/** True when the model accepts image input (`inputModalities` includes `image`). */
+	supportsVision?: boolean;
 	cached?: boolean;
 	fileSizeMb?: number;
+	/** Total context window in tokens, from `foundry model info`. */
+	contextLength?: number;
 }
+
+export type OaiContentPart =
+	| { type: 'text'; text: string }
+	| { type: 'image_url'; image_url: { url: string } };
 
 export interface OaiMessage {
 	role: 'system' | 'user' | 'assistant' | 'tool';
-	content: string | null;
+	content: string | OaiContentPart[] | null;
 	tool_call_id?: string;
 	tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[];
+}
+
+/** Flatten tool calls/results into plain text for servers that reject structured tool history. */
+export function stripToolHistory(messages: OaiMessage[]): OaiMessage[] {
+	const out: OaiMessage[] = [];
+	for (const m of messages) {
+		if (m.role === 'tool') {
+			out.push({ role: 'user', content: `Tool result:\n${typeof m.content === 'string' ? m.content : ''}` });
+		} else if (m.tool_calls?.length) {
+			const calls = m.tool_calls.map((c) => `Called ${c.function.name}(${c.function.arguments})`).join('\n');
+			const text = typeof m.content === 'string' ? m.content : '';
+			out.push({ role: 'assistant', content: [text, calls].filter(Boolean).join('\n') });
+		} else {
+			out.push(m);
+		}
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------- CLI
@@ -234,16 +259,38 @@ export async function listModels(base: string): Promise<Model[]> {
 	const { data } = (await res.json()) as V1Models;
 
 	const cli = await cliJson<CliModels>(['model', 'list', '--cached']);
-	// The CLI's `id` carries a `:version` suffix; its `displayName` is the /v1 id.
-	const meta = new Map(cli?.models.map((m) => [m.displayName ?? stripVersion(m.id), m]) ?? []);
+	// /v1 ids carry a `:version` suffix; the CLI's `displayName` doesn't, so key on the stripped form.
+	const meta = new Map(cli?.models.map((m) => [stripVersion(m.displayName ?? m.id), m]) ?? []);
+
+	// `model list` omits the context length; only `model info` reports it.
+	const contextLengths = new Map<string, number | undefined>();
+	const vision = new Map<string, boolean>();
+	await Promise.all(
+		[...new Set([...meta.values()].map((m) => m.alias).filter((a): a is string => !!a))].map(async (alias) => {
+			const info = await cliJson<{
+				model?: { contextLength?: number; variants?: { displayName?: string }[] };
+				inputModalities?: string[];
+			}>(['model', 'info', assertSafeModelId(alias)], 15_000);
+			for (const v of info?.model?.variants ?? []) {
+				if (v.displayName) {
+					contextLengths.set(v.displayName, info?.model?.contextLength);
+					vision.set(v.displayName, info?.inputModalities?.includes('image') ?? false);
+				}
+			}
+		})
+	);
 
 	return data
 		.filter((m) => {
-			const type = meta.get(m.id)?.type;
-			return !type || /chat/i.test(type); // hide whisper / embedding models
+			if (!cli) {
+				return true;
+			}
+			// /v1/models lists the whole catalog; the CLI knows which are downloaded.
+			const type = meta.get(stripVersion(m.id))?.type;
+			return type !== undefined && /chat|multimodal|unknown/i.test(type); // hide whisper / embedding models
 		})
 		.map((m) => {
-			const extra = meta.get(m.id);
+			const extra = meta.get(stripVersion(m.id));
 			return {
 				id: m.id,
 				alias: m.parent ?? extra?.alias,
@@ -251,6 +298,8 @@ export async function listModels(base: string): Promise<Model[]> {
 				supportsToolCalling: extra?.supportsToolCalling ?? false,
 				cached: true,
 				fileSizeMb: extra?.fileSizeMb,
+				supportsVision: vision.get(stripVersion(m.id)) ?? false,
+				contextLength: contextLengths.get(stripVersion(m.id)),
 			};
 		});
 }
@@ -311,7 +360,16 @@ export interface ToolCallDelta {
 }
 
 export interface ChatChunk {
-	choices?: { delta?: { content?: string | null; tool_calls?: ToolCallDelta[] } }[];
+	choices?: {
+		delta?: {
+			content?: string | null;
+			reasoning_content?: string | null;
+			reasoning?: string | null;
+			tool_calls?: ToolCallDelta[];
+		};
+		finish_reason?: string | null;
+	}[];
+	error?: { message?: string } | string;
 }
 
 /** Split an SSE byte stream into `data:` payloads. */
@@ -421,18 +479,28 @@ export function toOpenAiMessages(messages: readonly VsMessage[]): OaiMessage[] {
 		const role = message.role === 2 ? 'assistant' : 'user';
 		let text = '';
 		let toolCalls: OaiMessage['tool_calls'];
+		let images: string[] = [];
 
 		const flush = () => {
-			if (text || toolCalls) {
+			if (images.length && !toolCalls) {
+				const content: OaiContentPart[] = images.map((url) => ({ type: 'image_url', image_url: { url } }));
+				if (text) {
+					content.unshift({ type: 'text', text });
+				}
+				out.push({ role, content });
+			} else if (text || toolCalls) {
 				out.push({ role, content: text || null, ...(toolCalls && { tool_calls: toolCalls }) });
-				text = '';
-				toolCalls = undefined;
 			}
+			text = '';
+			toolCalls = undefined;
+			images = [];
 		};
 
 		for (const part of message.content as any[]) {
 			if (typeof part?.value === 'string') {
 				text += part.value;
+			} else if (typeof part?.mimeType === 'string' && part.mimeType.startsWith('image/') && part.data instanceof Uint8Array) {
+				images.push(`data:${part.mimeType};base64,${Buffer.from(part.data).toString('base64')}`);
 			} else if (part?.callId && typeof part.name === 'string') {
 				(toolCalls ??= []).push({
 					id: part.callId,

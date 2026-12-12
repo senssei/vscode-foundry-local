@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import {
 	Model,
+	OaiMessage,
 	ToolCallAccumulator,
 	assertSafeModelId,
 	cliAvailable,
@@ -14,6 +15,7 @@ import {
 	listModels,
 	loadModel,
 	setCliPath,
+	stripToolHistory,
 	streamChat,
 	toOpenAiMessages,
 } from './foundry.js';
@@ -44,6 +46,8 @@ class FoundryLocalProvider implements vscode.LanguageModelChatProvider {
 		this.changed.fire();
 	}
 
+	private lastKnown: vscode.LanguageModelChatInformation[] = [];
+
 	async provideLanguageModelChatInformation(
 		options: { silent: boolean }
 	): Promise<vscode.LanguageModelChatInformation[]> {
@@ -54,22 +58,29 @@ class FoundryLocalProvider implements vscode.LanguageModelChatProvider {
 			if (!options.silent) {
 				vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
 			}
-			return [];
+			// A transient failure (daemon restarting, slow CLI) must not unregister
+			// models, or sessions that reference them fail with "no longer registered".
+			return this.lastKnown;
 		}
 
-		const maxInputTokens = config().get<number>('maxInputTokens', 8192);
+		// 0 means "use the context length the CLI reports for each model".
+		const inputOverride = config().get<number>('maxInputTokens', 0);
 		const maxOutputTokens = config().get<number>('maxOutputTokens', 4096);
 
-		return models.map((m) => ({
-			id: m.id,
-			name: m.alias ?? m.id,
-			family: m.alias ?? m.id,
-			version: '1.0.0',
-			detail: m.device,
-			tooltip: `${m.id} — runs locally via ${this.sourceLabel}`,
-			maxInputTokens,
-			maxOutputTokens,
-			capabilities: { imageInput: false, toolCalling: m.supportsToolCalling ?? false },
+		return (this.lastKnown = models.map((m) => {
+			const fromModel = m.contextLength ? Math.max(m.contextLength - maxOutputTokens, 1024) : undefined;
+			const maxInputTokens = inputOverride > 0 ? inputOverride : fromModel ?? 32768;
+			return {
+				id: m.id,
+				name: m.alias ?? m.id,
+				family: m.alias ?? m.id,
+				version: '1.0.0',
+				detail: m.device,
+				tooltip: `${m.id} — runs locally via ${this.sourceLabel}`,
+				maxInputTokens,
+				maxOutputTokens,
+				capabilities: { imageInput: m.supportsVision ?? false, toolCalling: m.supportsToolCalling ?? false },
+			};
 		}));
 	}
 
@@ -81,7 +92,7 @@ class FoundryLocalProvider implements vscode.LanguageModelChatProvider {
 		token: vscode.CancellationToken
 	): Promise<void> {
 		const base = await this.resolveEndpoint();
-		const body = {
+		const body: Record<string, unknown> = {
 			model: model.id,
 			messages: toOpenAiMessages(messages),
 			max_tokens: model.maxOutputTokens,
@@ -112,6 +123,14 @@ class FoundryLocalProvider implements vscode.LanguageModelChatProvider {
 				if (emitted.chunks > 0 || token.isCancellationRequested) {
 					throw err;
 				}
+				// Some models are listed as tool-capable but publish no tool markers, so
+				// the server rejects the whole request. Answer without tools instead.
+				if (body.tools && /tool/i.test(err instanceof Error ? err.message : String(err))) {
+					delete body.tools;
+					delete body.tool_choice;
+					body.messages = stripToolHistory(body.messages as OaiMessage[]);
+					await this.pump(base, body, progress, controller.signal, emitted);
+				}
 			}
 			if (this.canLoadModels && emitted.chunks === 0 && !token.isCancellationRequested) {
 				await vscode.window.withProgress(
@@ -119,6 +138,12 @@ class FoundryLocalProvider implements vscode.LanguageModelChatProvider {
 					() => loadModel(model.id)
 				);
 				await this.pump(base, body, progress, controller.signal, emitted);
+			}
+			if (emitted.chunks === 0 && !token.isCancellationRequested) {
+				throw new Error(
+					`${model.name} returned no output. The prompt (plus tools) may exceed its context window — ` +
+						'try a new chat, fewer tools, or lower "foundryLocal.maxOutputTokens".'
+				);
 			}
 		} catch (err) {
 			if (token.isCancellationRequested) {
@@ -139,16 +164,37 @@ class FoundryLocalProvider implements vscode.LanguageModelChatProvider {
 		emitted: { chunks: number }
 	): Promise<void> {
 		const tools = new ToolCallAccumulator();
+		let reasoning = '';
+		let reported = false;
 		for await (const chunk of streamChat(base, body, signal)) {
-			emitted.chunks++;
+			if (chunk.error) {
+				throw new Error(typeof chunk.error === 'string' ? chunk.error : chunk.error.message ?? 'Foundry Local error');
+			}
 			const delta = chunk.choices?.[0]?.delta;
 			if (delta?.content) {
+				emitted.chunks++;
+				reported = true;
 				progress.report(new vscode.LanguageModelTextPart(delta.content));
+			}
+			reasoning += delta?.reasoning_content ?? delta?.reasoning ?? '';
+			if (delta?.tool_calls?.length) {
+				emitted.chunks++;
 			}
 			tools.push(delta?.tool_calls);
 		}
 		for (const call of tools.finish()) {
+			reported = true;
 			progress.report(new vscode.LanguageModelToolCallPart(call.callId, call.name, call.input));
+		}
+		// Reasoning models can spend the whole output budget thinking; showing
+		// that beats VS Code's opaque "empty response" failure.
+		if (!reported && reasoning) {
+			emitted.chunks++;
+			progress.report(new vscode.LanguageModelTextPart(reasoning));
+			reported = true;
+		}
+		if (!reported && emitted.chunks > 0) {
+			throw new Error('The model returned no output.');
 		}
 	}
 

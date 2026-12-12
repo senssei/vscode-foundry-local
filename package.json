@@ -2,7 +2,7 @@
   "name": "foundry-local-chat-provider",
   "displayName": "Foundry Local Chat by Senssei",
   "description": "Use your local Foundry Local models in VS Code chat — no cloud, no API key.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "senssei",
   "license": "MIT",
   "icon": "icon.png",
@@ -75,9 +75,9 @@
         },
         "foundryLocal.maxInputTokens": {
           "type": "number",
-          "default": 8192,
+          "default": 0,
           "scope": "machine",
-          "description": "Context window reported to VS Code. Foundry Local does not publish per-model context lengths, so lower this if you see truncation errors."
+          "description": "Context window reported to VS Code. 0 (default) uses each model's context length from `foundry model info` (32768 if unavailable). Set a value to cap it, e.g. to limit memory use. Agent mode needs roughly 24K or more."
         },
         "foundryLocal.maxOutputTokens": {
           "type": "number",

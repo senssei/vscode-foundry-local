@@ -12,27 +12,41 @@ export async function run(): Promise<void> {
 	);
 	assert.ok(models.length > 0, 'provider registered no models — is the Foundry Local daemon running?');
 
-	const model = models[0];
-	assert.equal(model.vendor, 'foundry-local');
-	assert.ok(model.maxInputTokens > 0);
+	// Some downloaded models can't be loaded by the runtime. FOUNDRY_MODEL pins one;
+	// otherwise the first model that actually answers is enough to prove the round trip.
+	const wanted = process.env.FOUNDRY_MODEL;
+	const candidates = wanted ? models.filter((m) => m.id === wanted || m.family === wanted) : models;
+	assert.ok(candidates.length > 0, `FOUNDRY_MODEL=${wanted} matches no model`);
 
-	const counted = await model.countTokens('hello world');
-	console.log('countTokens("hello world") ->', counted);
-	assert.ok(counted > 0);
+	const errors: string[] = [];
+	for (const model of candidates) {
+		console.log('trying:', model.id);
+		assert.equal(model.vendor, 'foundry-local');
+		assert.ok(model.maxInputTokens > 0);
 
-	const cts = new vscode.CancellationTokenSource();
-	const response = await model.sendRequest(
-		[vscode.LanguageModelChatMessage.User('Reply with exactly: PONG')],
-		{ justification: 'integration test' },
-		cts.token
-	);
+		const counted = await model.countTokens('hello world');
+		console.log('countTokens("hello world") ->', counted);
+		assert.ok(counted > 0);
 
-	let text = '';
-	for await (const chunk of response.text) {
-		text += chunk;
+		try {
+			const cts = new vscode.CancellationTokenSource();
+			const response = await model.sendRequest(
+				[vscode.LanguageModelChatMessage.User('Reply with exactly: PONG')],
+				{ justification: 'integration test' },
+				cts.token
+			);
+
+			let text = '';
+			for await (const chunk of response.text) {
+				text += chunk;
+			}
+			console.log('sendRequest ->', JSON.stringify(text));
+			assert.ok(text.trim().length > 0, 'model streamed no text through vscode.lm');
+			console.log('integration ok');
+			return;
+		} catch (err) {
+			errors.push(`${model.id}: ${String(err instanceof Error ? err.message : err).split('\n')[0]}`);
+		}
 	}
-	console.log('sendRequest ->', JSON.stringify(text));
-	assert.ok(text.trim().length > 0, 'model streamed no text through vscode.lm');
-
-	console.log('integration ok');
+	assert.fail(`no model answered:\n${errors.join('\n')}`);
 }
